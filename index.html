@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Swarm Survivor</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07080f; overflow: hidden; display: grid; place-items: center; }
+  canvas { display: block; touch-action: none; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// Swarm Survivor: you only move. The ship fires by itself at the nearest enemy. Collect gems to level up.
+const W = 800, H = 600;
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+cv.width = W; cv.height = H;
+function fit() { const s = Math.min((innerWidth || W) / W, (innerHeight || H) / H); cv.style.width = W * s + "px"; cv.style.height = H * s + "px"; }
+addEventListener("resize", fit); fit();
+const pos = e => { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / (r.width || W), y: (e.clientY - r.top) * H / (r.height || H) }; };
+let ac;
+function beep(f, d = 0.1, type = "sine", v = 0.06) {
+  try {
+    ac = ac || new AudioContext();
+    const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+    o.type = type; o.frequency.value = f; g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(1e-4, t + d);
+    o.connect(g).connect(ac.destination); o.start(t); o.stop(t + d);
+  } catch (e) {}
+}
+const load = k => { try { return +localStorage.getItem(k) || 0; } catch (e) { return 0; } };
+const save = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+function txt(s, x, y, size, color = "#fff", align = "center") {
+  ctx.font = `bold ${size}px system-ui, sans-serif`; ctx.fillStyle = color; ctx.textAlign = align; ctx.fillText(s, x, y);
+}
+const rand = (a, b) => a + Math.random() * (b - a);
+
+const G = { state: "menu", best: load("swarmSurvivorBest"), t: 0, deadT: 0, time: 0, p: null, mouse: null, keys: {},
+  bullets: [], enemies: [], gems: [], parts: [], kills: 0, xp: 0, level: 1, need: 5, fire: 0, spawn: 0, shake: 0, msgT: 0 };
+
+function start() {
+  G.state = "play"; G.time = 0; G.p = { x: W / 2, y: H / 2, hp: 5, inv: 0 }; G.mouse = null;
+  G.bullets = []; G.enemies = []; G.gems = []; G.parts = []; G.kills = 0; G.xp = 0; G.level = 1; G.need = 5; G.fire = 0; G.spawn = 1;
+}
+function begin() { if (G.state === "play") return; if (G.state === "dead" && G.deadT < 0.5) return; start(); }
+cv.addEventListener("pointermove", e => { G.mouse = pos(e); });
+cv.addEventListener("pointerdown", e => { e.preventDefault(); G.mouse = pos(e); begin(); });
+addEventListener("keydown", e => {
+  G.keys[e.code] = true;
+  if (e.code.startsWith("Arrow") || e.code === "Space") e.preventDefault();
+  if (e.code === "Space" || e.code === "Enter") begin();
+  if (/^(Arrow|Key[WASD])/.test(e.code)) G.mouse = null; // keyboard takes over from the pointer
+});
+addEventListener("keyup", e => { G.keys[e.code] = false; });
+
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) G.parts.push({ x, y, vx: rand(-200, 200), vy: rand(-200, 200), life: rand(0.2, 0.5), color });
+}
+const score = () => G.kills;
+
+function update(dt) {
+  G.t += dt; G.shake = Math.max(0, G.shake - dt * 40); G.msgT = Math.max(0, G.msgT - dt);
+  for (const q of G.parts) { q.x += q.vx * dt; q.y += q.vy * dt; q.life -= dt; }
+  G.parts = G.parts.filter(q => q.life > 0);
+  if (G.state === "dead") G.deadT += dt;
+  if (G.state !== "play") return;
+  G.time += dt;
+  const p = G.p; p.inv = Math.max(0, p.inv - dt);
+
+  // Movement: keys, or steer toward the pointer.
+  let dx = (G.keys.ArrowRight || G.keys.KeyD ? 1 : 0) - (G.keys.ArrowLeft || G.keys.KeyA ? 1 : 0);
+  let dy = (G.keys.ArrowDown || G.keys.KeyS ? 1 : 0) - (G.keys.ArrowUp || G.keys.KeyW ? 1 : 0);
+  if (!dx && !dy && G.mouse) { dx = G.mouse.x - p.x; dy = G.mouse.y - p.y; if (Math.hypot(dx, dy) < 6) dx = dy = 0; }
+  const len = Math.hypot(dx, dy);
+  if (len) { p.x += dx / len * 230 * dt; p.y += dy / len * 230 * dt; }
+  p.x = Math.max(14, Math.min(W - 14, p.x)); p.y = Math.max(14, Math.min(H - 14, p.y));
+
+  // Enemies arrive faster and tougher over time.
+  G.spawn -= dt;
+  if (G.spawn <= 0) {
+    const side = Math.floor(Math.random() * 4), big = Math.random() < Math.min(0.3, G.time / 200);
+    const x = side === 0 ? -20 : side === 1 ? W + 20 : rand(0, W), y = side === 2 ? -20 : side === 3 ? H + 20 : rand(0, H);
+    G.enemies.push({ x, y, r: big ? 18 : 11, hp: big ? 4 : 1, speed: (big ? 55 : rand(70, 110)) + Math.min(60, G.time * 0.6), big });
+    G.spawn = Math.max(0.16, 0.9 - G.time * 0.012);
+  }
+
+  // Auto fire at the nearest enemy. Extra barrels fan out.
+  G.fire -= dt;
+  if (G.fire <= 0 && G.enemies.length) {
+    let near = null, nd = 1e9;
+    for (const e of G.enemies) { const d = Math.hypot(e.x - p.x, e.y - p.y); if (d < nd) { nd = d; near = e; } }
+    const base = Math.atan2(near.y - p.y, near.x - p.x), barrels = 1 + Math.floor((G.level - 1) / 3);
+    for (let i = 0; i < barrels; i++) {
+      const a = base + (i - (barrels - 1) / 2) * 0.16;
+      G.bullets.push({ x: p.x, y: p.y, vx: Math.cos(a) * 560, vy: Math.sin(a) * 560, life: 1.2 });
+    }
+    G.fire = Math.max(0.1, 0.45 * Math.pow(0.9, G.level - 1));
+    beep(760, 0.03, "square", 0.015);
+  }
+
+  for (const b of G.bullets) {
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    for (const e of G.enemies) {
+      if (e.hp > 0 && Math.hypot(e.x - b.x, e.y - b.y) < e.r + 4) {
+        e.hp--; b.life = 0; burst(b.x, b.y, 3, "#fff");
+        if (e.hp <= 0) {
+          G.kills++; burst(e.x, e.y, e.big ? 20 : 10, e.big ? "#ff9a4d" : "#ff4d6d");
+          G.gems.push({ x: e.x, y: e.y, v: e.big ? 3 : 1 }); beep(e.big ? 200 : 300, 0.07, "triangle", 0.04);
+        }
+        break;
+      }
+    }
+  }
+  G.bullets = G.bullets.filter(b => b.life > 0);
+
+  for (const e of G.enemies) {
+    const d = Math.hypot(p.x - e.x, p.y - e.y) || 1;
+    e.x += (p.x - e.x) / d * e.speed * dt; e.y += (p.y - e.y) / d * e.speed * dt;
+    if (d < e.r + 12 && p.inv <= 0) {
+      p.hp--; p.inv = 1; G.shake = 14; beep(110, 0.3, "sawtooth", 0.1); burst(p.x, p.y, 20, "#7fe0ff");
+      if (p.hp <= 0) { G.state = "dead"; G.deadT = 0; if (score() > G.best) { G.best = score(); save("swarmSurvivorBest", G.best); } return; }
+    }
+  }
+  G.enemies = G.enemies.filter(e => e.hp > 0);
+
+  // Gems drift toward the ship when close.
+  for (const g of G.gems) {
+    const d = Math.hypot(p.x - g.x, p.y - g.y) || 1;
+    if (d < 90) { g.x += (p.x - g.x) / d * 400 * dt; g.y += (p.y - g.y) / d * 400 * dt; }
+    if (d < 16) {
+      g.got = true; G.xp += g.v; beep(900, 0.04, "sine", 0.03);
+      if (G.xp >= G.need) { G.xp -= G.need; G.level++; G.need = Math.round(G.need * 1.35 + 2); G.msgT = 1.2; beep(660, 0.3, "triangle", 0.08); }
+    }
+  }
+  G.gems = G.gems.filter(g => !g.got);
+}
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#090b1a"; ctx.fillRect(0, 0, W, H);
+  ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake);
+  ctx.strokeStyle = "rgba(124,92,255,0.1)"; ctx.lineWidth = 1;
+  for (let x = 0; x <= W; x += 50) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y <= H; y += 50) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  if (G.state === "menu") {
+    txt("SWARM SURVIVOR", W / 2, 210, 56);
+    txt("You only move. The ship fires by itself.", W / 2, 270, 20, "#b9c0e0");
+    txt("Collect green gems to level up: faster fire, more barrels.", W / 2, 300, 20, "#b9c0e0");
+    txt("Move with the mouse, touch, WASD or arrow keys.", W / 2, 330, 20, "#b9c0e0");
+    txt("CLICK OR PRESS SPACE", W / 2, 410, 22, "#7fe0ff");
+    if (G.best) txt("Best " + G.best + " kills", W / 2, 446, 16, "#b9c0e0");
+    return;
+  }
+  ctx.fillStyle = "#4dff9a";
+  for (const g of G.gems) { ctx.save(); ctx.translate(g.x, g.y); ctx.rotate(Math.PI / 4); ctx.fillRect(-4 - g.v, -4 - g.v, 8 + g.v * 2, 8 + g.v * 2); ctx.restore(); }
+  for (const e of G.enemies) {
+    ctx.fillStyle = e.big ? "#ff9a4d" : "#ff4d6d"; ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, 7); ctx.fill();
+  }
+  ctx.shadowBlur = 0; ctx.fillStyle = "#fff";
+  for (const b of G.bullets) { ctx.beginPath(); ctx.arc(b.x, b.y, 3.5, 0, 7); ctx.fill(); }
+  for (const q of G.parts) { ctx.globalAlpha = Math.min(1, q.life * 3); ctx.fillStyle = q.color; ctx.fillRect(q.x, q.y, 3, 3); }
+  ctx.globalAlpha = 1;
+  if (G.state === "play") {
+    const p = G.p;
+    ctx.globalAlpha = p.inv > 0 && Math.floor(G.t * 16) % 2 ? 0.3 : 1;
+    ctx.fillStyle = "#7fe0ff"; ctx.shadowColor = "#7fe0ff"; ctx.shadowBlur = 18;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 12, 0, 7); ctx.fill(); ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  }
+  // HUD: kills, health, level and XP bar.
+  txt(G.kills + " kills", 16, 34, 26, "#fff", "left");
+  txt("♥".repeat(Math.max(0, G.p.hp)), 16, 62, 22, "#ff4d6d", "left");
+  txt("LV " + G.level, W - 16, 30, 20, "#4dff9a", "right");
+  ctx.fillStyle = "#1c2146"; ctx.fillRect(W - 176, 40, 160, 8);
+  ctx.fillStyle = "#4dff9a"; ctx.fillRect(W - 176, 40, 160 * Math.min(1, G.xp / G.need), 8);
+  if (G.msgT > 0) { ctx.globalAlpha = Math.min(1, G.msgT * 2); txt("LEVEL UP!", W / 2, 110, 30, "#4dff9a"); ctx.globalAlpha = 1; }
+  if (G.state === "dead") {
+    ctx.fillStyle = "rgba(7,8,15,0.75)"; ctx.fillRect(-20, -20, W + 40, H + 40);
+    txt("OVERRUN", W / 2, 240, 50); txt(G.kills + " kills in " + Math.floor(G.time) + " s", W / 2, 290, 28, "#ffd23a");
+    txt(score() >= G.best && score() > 0 ? "New best!" : "Best " + G.best, W / 2, 322, 16, "#b9c0e0");
+    if (G.deadT > 0.5) txt("CLICK TO RETRY", W / 2, 380, 20, "#7fe0ff");
+  }
+}
+
+let last = performance.now();
+function frame(now) { const dt = Math.min(0.033, (now - last) / 1000); last = now; update(dt); draw(); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
